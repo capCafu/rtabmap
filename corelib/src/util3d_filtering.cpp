@@ -1632,7 +1632,6 @@ pcl::IndicesPtr proportionalRadiusFilteringImpl(
 			cv::Point3f point = cv::Point3f(cloud->at(i).x,cloud->at(i).y, cloud->at(i).z);
 			float radiusSearch = factor * cv::norm(viewpoint-point);
 			int k = tree->radiusSearch(cloud->at(i), radiusSearch, kIndices, kDistances);
-			printf("Found k=%d (radius=%f) for %d (factor=%f dist to viewpoint=%f)\n", k, radiusSearch, i, factor, cv::norm(viewpoint-point));
 			bool keep = k>0;
 			for(int j=0; j<k && keep; ++j)
 			{
@@ -1645,14 +1644,12 @@ pcl::IndicesPtr proportionalRadiusFilteringImpl(
 					UASSERT(viewpointIter != viewpoints.end());
 					viewpoint = cv::Point3f(viewpointIter->second.x(), viewpointIter->second.y(), viewpointIter->second.z());
 					float radiusSearchTmp = factor * cv::norm(viewpoint-pointTmp) * neighborScale;
-					printf("Check neighbor %d dist to %d = %f >? %f\n", kIndices[j], i, sqrt(distPtSqr), radiusSearchTmp);
 					if(distPtSqr > radiusSearchTmp*radiusSearchTmp)
 					{
 						keep = false;
 					}
 				}
 			}
-			printf("keep %d = %s\n", i, keep?"true":"false");
 			kept[i] = keep;
 		}
 		pcl::IndicesPtr output(new std::vector<int>(cloud->size()));
