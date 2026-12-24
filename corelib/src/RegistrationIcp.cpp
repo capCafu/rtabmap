@@ -257,9 +257,9 @@ void RegistrationIcp::parseParameters(const ParametersMap & parameters)
 		UWARN("Parameter %s is set to 2 but RTAB-Map has not been built with CCCoreLib support. Setting to %d.", Parameters::kIcpStrategy().c_str(), _strategy);
 	}
 #else
-	if(_strategy==2 && _pointToPlane)
+	if(_strategy==2 && _pointToPlane && !icpCCPointToPlaneAvailable())
 	{
-		UWARN("%s cannot be used with %s=2 (CCCoreLib), setting %s to false", Parameters::kIcpPointToPlane().c_str(), Parameters::kIcpStrategy().c_str(), Parameters::kIcpPointToPlane().c_str());
+		UWARN("%s cannot be used with %s=2 (CCCoreLib) with this CCCoreLib version, setting %s to false", Parameters::kIcpPointToPlane().c_str(), Parameters::kIcpStrategy().c_str(), Parameters::kIcpPointToPlane().c_str());
 		_pointToPlane = false;
 	}
 #endif
@@ -774,6 +774,30 @@ Transform RegistrationIcp::computeTransformationImpl(
 				}
 				else
 #endif
+#ifdef RTABMAP_CCCORELIB
+				if(_strategy==2)
+				{
+					icpT = icpCC<pcl::PointXYZINormal>(
+							fromCloudNormals,
+							toCloudNormals,
+							_maxIterations,
+							_epsilon,
+							this->force3DoF(),
+							_force4DoF,
+							_ccSamplingLimit,
+							_outlierRatio,
+							_ccFilterOutFarthestPoints,
+							_ccMaxFinalRMS,
+							&info.icpRMS,
+							&msg);
+					hasConverged = !icpT.isNull();
+					if(hasConverged)
+					{
+						fromCloudNormalsRegistered = util3d::transformPointCloud(fromCloudNormals, icpT);
+					}
+				}
+				else
+#endif
 				{
 					icpT = util3d::icpPointToPlane(
 							fromCloudNormals,
@@ -914,7 +938,7 @@ Transform RegistrationIcp::computeTransformationImpl(
 #ifdef RTABMAP_CCCORELIB
 					if(_strategy==2)
 					{
-						icpT = icpCC(
+						icpT = icpCC<pcl::PointXYZI>(
 								fromCloud,
 								toCloud,
 								_maxIterations,

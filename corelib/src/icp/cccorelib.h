@@ -30,11 +30,52 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 #include <CCCoreLib/RegistrationTools.h>
 
+#include <type_traits>
+
 namespace rtabmap {
 
+namespace icpcc_detail {
+
+// The point-to-plane metric was added to CCCoreLib in November 2026
+// (CCCoreLib #144). Older versions have no Parameters::errorMetric.
+template<typename ICPTools>
+auto setPointToPlane(typename ICPTools::Parameters & params, int)
+	-> decltype(params.errorMetric = ICPTools::POINT_TO_PLANE, bool())
+{
+	params.errorMetric = ICPTools::POINT_TO_PLANE;
+	return true;
+}
+template<typename ICPTools>
+bool setPointToPlane(typename ICPTools::Parameters &, long)
+{
+	return false;
+}
+
+inline void addNormal(CCCoreLib::PointCloud &, const pcl::PointXYZI &)
+{
+}
+inline void addNormal(CCCoreLib::PointCloud & cloud, const pcl::PointXYZINormal & point)
+{
+	// With force3DoF, the points are flattened but the normals are kept: the
+	// horizontal surfaces then have no effect and the vertical ones the full effect.
+	cloud.addNormal(CCVector3(point.normal_x, point.normal_y, point.normal_z));
+}
+
+} // namespace icpcc_detail
+
+// Returns true if the CCCoreLib version used supports the point-to-plane metric.
+inline bool icpCCPointToPlaneAvailable()
+{
+	CCCoreLib::ICPRegistrationTools::Parameters params;
+	return icpcc_detail::setPointToPlane<CCCoreLib::ICPRegistrationTools>(params, 0);
+}
+
+// With PointXYZINormal clouds, the point-to-plane metric is used, with the
+// normals of fromCloud (see icpCCPointToPlaneAvailable()).
+template<typename PointT>
 rtabmap::Transform icpCC(
-		const pcl::PointCloud<pcl::PointXYZI>::Ptr & fromCloud,
-		pcl::PointCloud<pcl::PointXYZI>::Ptr & toCloud,
+		const typename pcl::PointCloud<PointT>::Ptr & fromCloud,
+		const typename pcl::PointCloud<PointT>::Ptr & toCloud,
 		int maxIterations = 150,
 		double minRMSDecrease = 0.00001,
 		bool force3DoF = false,
@@ -46,6 +87,7 @@ rtabmap::Transform icpCC(
 		float * finalRMS = 0,
 		std::string * errorMsg = 0)
 {
+	const bool pointToPlane = std::is_same<PointT, pcl::PointXYZINormal>::value;
 	UDEBUG("maxIterations=%d", maxIterations);
 	UDEBUG("minRMSDecrease=%f", minRMSDecrease);
 	UDEBUG("samplingLimit=%d", samplingLimit);
@@ -53,6 +95,7 @@ rtabmap::Transform icpCC(
 	UDEBUG("filterOutFarthestPoints=%s", filterOutFarthestPoints?"true":"false");
 	UDEBUG("force 3DoF=%s 4DoF=%s", force3DoF?"true":"false", force4DoF?"true":"false");
 	UDEBUG("maxFinalRMS=%f", maxFinalRMS);
+	UDEBUG("pointToPlane=%s", pointToPlane?"true":"false");
 
 	rtabmap::Transform icpTransformation;
 
@@ -78,6 +121,16 @@ rtabmap::Transform icpCC(
 		params.dataWeights = nullptr;           //! Weights for data points (optional)
 		params.transformationFilters = force3DoF?33:force4DoF?1:0;  //! Filters to be applied on the resulting transformation at each step (experimental) - see RegistrationTools::TRANSFORMATION_FILTERS flags
 		params.maxThreadCount = 0;              //! Maximum number of threads to use (0 = max)
+		if(pointToPlane && !icpcc_detail::setPointToPlane<CCCoreLib::ICPRegistrationTools>(params, 0))
+		{
+			std::string msg = "CCCoreLib has failed: this version of CCCoreLib doesn't support point to plane ICP";
+			UERROR("%s", msg.c_str());
+			if(errorMsg)
+			{
+				*errorMsg = msg;
+			}
+			return Transform();
+		}
 	}
 
 	double finalError = 0.0;
@@ -87,6 +140,10 @@ rtabmap::Transform icpCC(
 	CCCoreLib::PointCloud fromPointCloud = CCCoreLib::PointCloud();
 
 	fromPointCloud.reserve(fromCloud->points.size());
+	if(pointToPlane)
+	{
+		fromPointCloud.reserveNormals(fromCloud->points.size());
+	}
 	for(uint nIndex=0; nIndex < fromCloud->points.size(); nIndex++)
 	{
 		CCVector3 P;
@@ -94,6 +151,8 @@ rtabmap::Transform icpCC(
 		P.y = fromCloud->points[nIndex].y;
 		P.z = force3DoF?0:fromCloud->points[nIndex].z;
 		fromPointCloud.addPoint(P);
+		// fromPointCloud is the model cloud, which needs the normals
+		icpcc_detail::addNormal(fromPointCloud, fromCloud->points[nIndex]);
 	}
 	toPointCloud.reserve(toCloud->points.size());
 	for(uint nIndex=0; nIndex < toCloud->points.size(); nIndex++)

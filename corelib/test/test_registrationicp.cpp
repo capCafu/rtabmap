@@ -34,6 +34,7 @@
 
 #include <opencv2/core.hpp>
 
+#include <algorithm>
 #include <cmath>
 #include <thread>
 #include <vector>
@@ -46,6 +47,14 @@
 #include <pcl/point_types.h>
 #include <rtabmap/core/util3d.h>
 #include "icp/libpointmatcher.h"
+#endif
+#ifdef RTABMAP_CCCORELIB
+// Private header, for icpCCPointToPlaneAvailable().
+#include <pcl/point_cloud.h>
+#include <pcl/point_types.h>
+#include <rtabmap/core/Parameters.h>
+#include <rtabmap/utilite/ULogger.h>
+#include "icp/cccorelib.h"
 #endif
 
 using namespace rtabmap;
@@ -509,17 +518,30 @@ ParametersMap corridorIcpParams(RegistrationIcp::IcpStrategy strategy)
 }
 
 // Corridor tests are inherently about the PointToPlane + low-complexity
-// strategy path; CCCoreLib doesn't expose PointToPlane in rtabmap's wrapper
-// so it's excluded from this fixture.
-
-// PointToPlane-capable backends -- everything except CCCoreLib among the
-// available strategies in this build.
+// strategy path, so they only use the PointToPlane-capable backends: the
+// available strategies in this build, except CCCoreLib when the CCCoreLib
+// version used doesn't support PointToPlane.
 std::vector<RegistrationIcp::IcpStrategy> pointToPlaneCapableStrategies()
 {
 	std::vector<RegistrationIcp::IcpStrategy> s;
 	for(auto strategy : availableIcpStrategies())
 	{
-		if(strategy != RegistrationIcp::kIcpCCCoreLib) s.push_back(strategy);
+#ifdef RTABMAP_CCCORELIB
+		if(strategy == RegistrationIcp::kIcpCCCoreLib && !icpCCPointToPlaneAvailable()) continue;
+#endif
+		s.push_back(strategy);
+	}
+	return s;
+}
+
+// 2D PointToPlane backends: PCL has no 2D PointToPlane estimator
+// (TransformationEstimation2D is point-to-point only).
+std::vector<RegistrationIcp::IcpStrategy> pointToPlane2DCapableStrategies()
+{
+	std::vector<RegistrationIcp::IcpStrategy> s;
+	for(auto strategy : pointToPlaneCapableStrategies())
+	{
+		if(strategy != RegistrationIcp::kIcpPCL) s.push_back(strategy);
 	}
 	return s;
 }
@@ -689,7 +711,7 @@ TEST_P(CorridorTest, Drone_WithXGuess_RecoversFullTransform)
 // Force4DoF variants of the drone tests. libpointmatcher only -- it's the
 // only backend that exposes a 4DoF PointToPlane minimiser via its force4DOF
 // parameter. PCL has no Force4DoF support (RegistrationIcp warns + falls
-// back), and CCCoreLib's PointToPoint path doesn't run on PointToPlane.
+// back), and CCCoreLib isn't covered yet.
 //
 // Models a moving drone with a perfect IMU: the drone really is rolled
 // and pitched in the world (full 6DoF truth applied to the `to` scan),
@@ -778,12 +800,12 @@ TEST(RegistrationIcpTest, Corridor3D_Drone4DoF_ImuPlusXGuess_RecoversFullTransfo
 // 2D corridor tests: PCL has no 2D PointToPlane estimator
 // (TransformationEstimation2D is point-to-point only), so the
 // low-complexity machinery never fires on PCL+2D and the iteration
-// drifts unchecked. Skip when libpointmatcher isn't available.
+// drifts unchecked. Run on libpointmatcher and CCCoreLib only.
 TEST(RegistrationIcpTest, Corridor2D_NoGuess_FailsToRecoverXButGetsYAndYaw)
 {
-	if(defaultIcpStrategy() != RegistrationIcp::kIcpPointMatcher)
+	if(pointToPlane2DCapableStrategies().empty())
 	{
-		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher";
+		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher or CCCoreLib";
 	}
 	// 2D analogue: two parallel lines along x. Same degeneracy + same
 	// infinite-corridor model (independent `to` sample, x stripped from
@@ -797,28 +819,32 @@ TEST(RegistrationIcpTest, Corridor2D_NoGuess_FailsToRecoverXButGetsYAndYaw)
 					/*seed=*/0xBA5EBA11),
 			observableMotion(truth).inverse());
 
-	RegistrationInfo info;
-	const Transform t = runIcp(defaultIcpStrategy(), from, to,
-			corridorIcpParams(defaultIcpStrategy()),
-			Transform::getIdentity(), &info);
-	ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
-	EXPECT_LT(info.icpStructuralComplexity, 0.02f)
-			<< "expected 2D corridor to land below low-complexity threshold; got "
-			<< info.icpStructuralComplexity;
+	for(auto strategy : pointToPlane2DCapableStrategies())
+	{
+		SCOPED_TRACE(RegistrationIcp::strategyName(strategy));
+		RegistrationInfo info;
+		const Transform t = runIcp(strategy, from, to,
+				corridorIcpParams(strategy),
+				Transform::getIdentity(), &info);
+		ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
+		EXPECT_LT(info.icpStructuralComplexity, 0.02f)
+				<< "expected 2D corridor to land below low-complexity threshold; got "
+				<< info.icpStructuralComplexity;
 
-	float x, y, z, roll, pitch, yawOut;
-	t.getTranslationAndEulerAngles(x, y, z, roll, pitch, yawOut);
-	EXPECT_LT(std::abs(x), 0.1f)
-			<< "expected x to stay near guess (=0), got " << x;
-	EXPECT_NEAR(0.05f, y, 1e-2f);
-	EXPECT_NEAR(yaw, yawOut, 5e-3f);
+		float x, y, z, roll, pitch, yawOut;
+		t.getTranslationAndEulerAngles(x, y, z, roll, pitch, yawOut);
+		EXPECT_LT(std::abs(x), 0.1f)
+				<< "expected x to stay near guess (=0), got " << x;
+		EXPECT_NEAR(0.05f, y, 1e-2f);
+		EXPECT_NEAR(yaw, yawOut, 5e-3f);
+	}
 }
 
 TEST(RegistrationIcpTest, Corridor2D_WithXGuess_RecoversFullTransform)
 {
-	if(defaultIcpStrategy() != RegistrationIcp::kIcpPointMatcher)
+	if(pointToPlane2DCapableStrategies().empty())
 	{
-		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher";
+		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher or CCCoreLib";
 	}
 	const LaserScan from = makeCorridor2D();
 	const float yaw = 3.0f * static_cast<float>(M_PI) / 180.0f;
@@ -830,13 +856,17 @@ TEST(RegistrationIcpTest, Corridor2D_WithXGuess_RecoversFullTransform)
 			observableMotion(truth).inverse());
 
 	const Transform xGuess(1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f);
-	RegistrationInfo info;
-	const Transform t = runIcp(defaultIcpStrategy(), from, to,
-			corridorIcpParams(defaultIcpStrategy()), xGuess, &info);
-	ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
-	EXPECT_LT(t.getDistance(truth), 2e-2f)
-			<< "got=" << t.prettyPrint() << " truth=" << truth.prettyPrint();
-	EXPECT_LT(t.getAngle(truth), 5e-3f);
+	for(auto strategy : pointToPlane2DCapableStrategies())
+	{
+		SCOPED_TRACE(RegistrationIcp::strategyName(strategy));
+		RegistrationInfo info;
+		const Transform t = runIcp(strategy, from, to,
+				corridorIcpParams(strategy), xGuess, &info);
+		ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
+		EXPECT_LT(t.getDistance(truth), 2e-2f)
+				<< "got=" << t.prettyPrint() << " truth=" << truth.prettyPrint();
+		EXPECT_LT(t.getAngle(truth), 5e-3f);
+	}
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -853,9 +883,9 @@ INSTANTIATE_TEST_SUITE_P(
 // DoF, so structural complexity stays well above
 // Icp/PointToPlaneMinComplexity and the low-complexity fallback does NOT
 // fire.  PCL has no 2D PointToPlane estimator (TransformationEstimation2D
-// is point-to-point only), so the 2D L-corner case is libpointmatcher-only;
-// the 3D room corner case runs on both PCL and libpointmatcher.  CCCoreLib
-// has no PointToPlane support and is skipped on both.
+// is point-to-point only), so the 2D L-corner case runs on libpointmatcher
+// and CCCoreLib only; the 3D room corner case runs on all of them (CCCoreLib
+// when its version supports PointToPlane).
 // =====================================================================
 
 namespace {
@@ -903,12 +933,12 @@ INSTANTIATE_TEST_SUITE_P(
 
 TEST(RegistrationIcpTest, RoomCorner2D_PointToPlane_RecoversFullTransform)
 {
-	// libpointmatcher only -- PCL's TransformationEstimation2D is
+	// Not on PCL -- PCL's TransformationEstimation2D is
 	// point-to-point and crashes mid-iteration when fed normals; see
 	// makeCorridor2D / util3d_registration.cpp for context.
-	if(defaultIcpStrategy() != RegistrationIcp::kIcpPointMatcher)
+	if(pointToPlane2DCapableStrategies().empty())
 	{
-		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher";
+		GTEST_SKIP() << "2D PointToPlane requires libpointmatcher or CCCoreLib";
 	}
 	const LaserScan from = makeRoomCorner2D();
 	const float yaw = 3.0f * static_cast<float>(M_PI) / 180.0f;
@@ -918,17 +948,21 @@ TEST(RegistrationIcpTest, RoomCorner2D_PointToPlane_RecoversFullTransform)
 					/*pointsPerLine=*/500, /*seed=*/0xBA5EBA11),
 			truth.inverse());
 
-	RegistrationInfo info;
-	const Transform t = runIcp(RegistrationIcp::kIcpPointMatcher, from, to,
-			corridorIcpParams(RegistrationIcp::kIcpPointMatcher),
-			Transform::getIdentity(), &info);
-	ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
-	EXPECT_GT(info.icpStructuralComplexity, 0.02f)
-			<< "expected room corner to stay above low-complexity threshold; got "
-			<< info.icpStructuralComplexity;
-	EXPECT_LT(t.getDistance(truth), 1e-2f)
-			<< "got=" << t.prettyPrint() << " truth=" << truth.prettyPrint();
-	EXPECT_LT(t.getAngle(truth), 5e-3f);
+	for(auto strategy : pointToPlane2DCapableStrategies())
+	{
+		SCOPED_TRACE(RegistrationIcp::strategyName(strategy));
+		RegistrationInfo info;
+		const Transform t = runIcp(strategy, from, to,
+				corridorIcpParams(strategy),
+				Transform::getIdentity(), &info);
+		ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
+		EXPECT_GT(info.icpStructuralComplexity, 0.02f)
+				<< "expected room corner to stay above low-complexity threshold; got "
+				<< info.icpStructuralComplexity;
+		EXPECT_LT(t.getDistance(truth), 1e-2f)
+				<< "got=" << t.prettyPrint() << " truth=" << truth.prettyPrint();
+		EXPECT_LT(t.getAngle(truth), 5e-3f);
+	}
 }
 
 // =====================================================================
@@ -1229,12 +1263,13 @@ TEST_P(RegistrationIcpStrategyTest, VoxelDownsamplingPreservesRecoveryOn2DScan)
 
 TEST_P(RegistrationIcpStrategyTest, PointToPlaneVariantRecoversSmallMotion)
 {
-	// CCCoreLib doesn't implement point-to-plane: RegistrationIcp warns and
+	// CCCoreLib versions without point-to-plane: RegistrationIcp warns and
 	// falls back to point-to-point on that backend, which is still a valid
 	// run but doesn't actually exercise the point-to-plane code path. Skip.
-	if(strategy() == RegistrationIcp::kIcpCCCoreLib)
+	const std::vector<RegistrationIcp::IcpStrategy> capable = pointToPlaneCapableStrategies();
+	if(std::find(capable.begin(), capable.end(), strategy()) == capable.end())
 	{
-		GTEST_SKIP() << "CCCoreLib does not support point-to-plane ICP";
+		GTEST_SKIP() << "This CCCoreLib version does not support point-to-plane ICP";
 	}
 	const LaserScan from = makeScan(makeRandomCloud());
 	const Transform truth(0.03f, 0.02f, -0.01f, 0.0f, 0.0f,
@@ -1250,10 +1285,18 @@ TEST_P(RegistrationIcpStrategyTest, PointToPlaneVariantRecoversSmallMotion)
 	// Pure random points have low PCA structural complexity; relax the
 	// minimum so point-to-plane stays active.
 	extra[Parameters::kIcpPointToPlaneMinComplexity()] = "0.0";
+	if(strategy() == RegistrationIcp::kIcpCCCoreLib)
+	{
+		// CCCoreLib stops when the RMS decreases by less than Icp/Epsilon:
+		// 1e-3 stops it ~2.5 cm short on this motion (with point-to-point too).
+		extra[Parameters::kIcpEpsilon()] = "1e-5";
+	}
 
 	RegistrationInfo info;
 	const Transform t = runIcp(strategy(), from, to, extra, Transform::getIdentity(), &info);
 	ASSERT_FALSE(t.isNull()) << info.rejectedMsg;
+	// Only computed on the point-to-plane path
+	EXPECT_GT(info.icpStructuralComplexity, 0.0f);
 	EXPECT_LT(t.getDistance(truth), tol());
 	EXPECT_LT(t.getAngle(truth), tol());
 }

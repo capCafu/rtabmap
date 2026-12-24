@@ -97,6 +97,11 @@ ENDIF(GTSAM_FOUND)
 IF(libpointmatcher_FOUND)
 	target_link_libraries(test_corelib ${libpointmatcher_LIBRARIES})
 ENDIF(libpointmatcher_FOUND)
+# Same for corelib/src/icp/cccorelib.h (icpCCPointToPlaneAvailable()), which
+# needs the CCCoreLib headers.
+IF(CCCoreLib_FOUND)
+	target_link_libraries(test_corelib CCCoreLib::CCCoreLib)
+ENDIF(CCCoreLib_FOUND)
 
 # The timeouts below are sized for an optimized build; at -O0 (Debug, or
 # coverage, which forces -O0) these tests run 5-40x slower.
